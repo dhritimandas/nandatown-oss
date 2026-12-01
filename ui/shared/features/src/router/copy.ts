@@ -157,7 +157,7 @@ export const copy = {
   notRoutable: (p: string) =>
     `The router can’t call ${p}: it isn’t built in or a registered custom provider.`,
   registryTitle: 'Models the router picks per tier',
-  registryWayOut: 'Superusers change these with nandatown model-registry set.',
+  registryWayOut: 'Superusers change these with nasiko model-registry set.',
   registryEmpty: 'No tier models set',
   tierLabels: ['Advanced reasoning', 'Balanced', 'Fast responses'] as const,
   catalogFailed: 'Couldn’t load the provider catalog',
@@ -295,7 +295,10 @@ export const copy = {
 
   // Custom provider sheet
   cpNew: 'Add custom provider',
-  cpDescription: 'An endpoint the router can call, for every user’s configs.',
+  cpDescription: (shared: boolean) =>
+    shared
+      ? 'An endpoint the router can call, for your configs and other superusers’, so the platform’s own agents can use it.'
+      : 'An endpoint the router can call, for your own configs only. No one else sees it or spends its key.',
   cpEdit: (name: string) => `Edit ${name}`,
   cpName: 'Name',
   cpNamePlaceholder: 'e.g. my-vllm',

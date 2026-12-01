@@ -18,14 +18,18 @@ use tokio::sync::{Semaphore, SemaphorePermit};
 use uuid::Uuid;
 
 use super::{net, wire};
-use crate::{auth::Claims, rate_limit::RateLimiter, state::AppState};
+use crate::{
+    auth::Claims,
+    rate_limit::{RateLimitStore, RateLimiter},
+    state::AppState,
+};
 
 // Global PER PROCESS: at most two connections can be held by remote work.
 // Refuse immediately instead of accumulating waiting HTTP tasks/DB leases.
 static OUTBOUND_SLOTS: Semaphore = Semaphore::const_new(2);
 const MAX_TEXT: usize = 8 * 1024;
 
-pub(crate) fn router() -> Router<AppState> {
+pub(crate) fn router(rate_limits: &RateLimitStore) -> Router<AppState> {
     Router::new()
         .route("/nanda/external-agents", get(list).post(register))
         .route("/nanda/external-agents/preview", post(preview))
@@ -33,7 +37,12 @@ pub(crate) fn router() -> Router<AppState> {
         .route("/nanda/external-agents/{id}", delete(disconnect))
         .layer(DefaultBodyLimit::max(32 * 1024))
         .layer(middleware::from_fn_with_state(
-            RateLimiter::new(30, Duration::from_secs(60)),
+            RateLimiter::new(
+                rate_limits,
+                "nanda-external-a2a",
+                30,
+                Duration::from_secs(60),
+            ),
             limit_owner,
         ))
         .layer(middleware::map_response(|mut res: Response| async {
@@ -49,7 +58,7 @@ async fn limit_owner(
     request: Request,
     next: middleware::Next,
 ) -> Response {
-    if let Err(wait) = limiter.check(&claims.sub) {
+    if let Err(wait) = limiter.check(&claims.sub).await {
         let mut response = Failure(StatusCode::TOO_MANY_REQUESTS, "rate_limited").into_response();
         if let Ok(value) = HeaderValue::from_str(&wait.as_secs().max(1).to_string()) {
             response.headers_mut().insert(header::RETRY_AFTER, value);

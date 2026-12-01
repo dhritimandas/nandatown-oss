@@ -4,8 +4,10 @@ mod net;
 mod routes;
 mod wire;
 
-pub(crate) fn router() -> axum::Router<crate::state::AppState> {
-    routes::router()
+pub(crate) fn router(
+    rate_limits: &crate::rate_limit::RateLimitStore,
+) -> axum::Router<crate::state::AppState> {
+    routes::router(rate_limits)
 }
 
 pub(crate) async fn page() -> impl axum::response::IntoResponse {

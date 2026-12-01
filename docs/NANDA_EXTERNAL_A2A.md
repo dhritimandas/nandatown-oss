@@ -99,6 +99,10 @@ Town rechecks the card before sending a task, pins DNS results per operation, an
 
 ### Check a hosted installation with a second person
 
+Before using an upgraded hosted service, verify that the selected build starts
+and its migrations apply on a staging copy of the intended database. A passing
+fresh-database rehearsal doesn't verify an existing database upgrade.
+
 Use an agent whose owner has agreed to the test. Record the Town build and agent version. Ask someone with an ordinary member account to follow steps 1 and 2 without admin access. Use a harmless task with a known answer and a fresh identifier, such as “What is 8 + 9? Include the label demo-42” with a new label each run. For a peer that returns a **Task**, compare the task ID, context ID, answer and label with the record on the agent's host. Then disconnect, check that the connection is gone from Town and confirm with the owner that the agent is still running.
 
 Note how long setup took and where the member needed help. Keep prompts synthetic and credentials out of screenshots. This verifies **Town calling one independently hosted agent**. To demonstrate use of a service as well, have the agent call one permitted tool and check its actual result using the [gateway steps](#optional-let-your-agent-use-towns-model-and-tool-gateways).

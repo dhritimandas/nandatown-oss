@@ -620,12 +620,54 @@ pub(crate) async fn list(
     claims: Claims,
     Query(q): Query<ListQuery>,
 ) -> impl IntoResponse {
-    let limit = q.limit.clamp(1, 100);
-    let offset = q.offset.max(0);
+    let user_id = match claims.user_uuid() {
+        Ok(id) => id,
+        Err(e) => return e.into_response(),
+    };
 
-    let scope = match listing_scope(&state, &claims).await {
-        Ok(s) => s,
-        Err(resp) => return resp,
+    match list_agents(
+        &state,
+        user_id,
+        claims.is_superuser,
+        q.owner,
+        q.status.as_deref(),
+        q.limit,
+        q.offset,
+    )
+    .await
+    {
+        Ok(list) => Json(list).into_response(),
+        Err(e) => {
+            tracing::error!(%e, "list agents: db error");
+            (StatusCode::INTERNAL_SERVER_ERROR, "internal server error").into_response()
+        }
+    }
+}
+
+pub async fn list_agents(
+    state: &AppState,
+    user_id: Uuid,
+    is_superuser: bool,
+    owner: Option<Uuid>,
+    status: Option<&str>,
+    limit: i64,
+    offset: i64,
+) -> Result<Vec<Agent>, sqlx::Error> {
+    let limit = limit.clamp(1, 100);
+    let offset = offset.max(0);
+
+    let (scope_user, org_granted): (Option<Uuid>, Vec<String>) = if is_superuser {
+        (None, Vec::new())
+    } else {
+        let identity = nasiko_auth::Identity {
+            user_id: user_id.to_string(),
+            username: String::new(),
+            is_superuser: false,
+        };
+        (
+            Some(user_id),
+            state.auth.org_granted_agent_ids(&identity).await,
+        )
     };
 
     let sql = format!(
@@ -640,26 +682,18 @@ pub(crate) async fn list(
         access = agent_access_predicate("$3", "$6", "agents")
     );
 
-    let agents = sqlx::query_as::<_, Agent>(&sql)
-        .bind(q.owner)
-        .bind(&q.status)
-        .bind(scope.user)
+    let mut agents = sqlx::query_as::<_, Agent>(&sql)
+        .bind(owner)
+        .bind(status)
+        .bind(scope_user)
         .bind(limit)
         .bind(offset)
-        .bind(&scope.org_granted)
+        .bind(&org_granted)
         .fetch_all(&state.db)
-        .await;
+        .await?;
 
-    match agents {
-        Ok(mut list) => {
-            reconcile_running_status(&state, &mut list).await;
-            Json(list).into_response()
-        }
-        Err(e) => {
-            tracing::error!(%e, "list agents: db error");
-            (StatusCode::INTERNAL_SERVER_ERROR, "internal server error").into_response()
-        }
-    }
+    reconcile_running_status(state, &mut agents).await;
+    Ok(agents)
 }
 
 /// A container that crashed after its last deploy/restart call still reads
@@ -1337,11 +1371,157 @@ pub(crate) async fn update(
 }
 
 #[derive(Serialize, ToSchema)]
-pub(crate) struct DeletedAgent {
+pub struct DeletedAgent {
     deleted: bool,
     agent_id: Uuid,
     containers_stopped: usize,
     runtime_errors: Vec<String>,
+}
+
+pub enum DeleteAgentOutcome {
+    Deleted(DeletedAgent),
+    Forbidden,
+    NotFound,
+    Error(sqlx::Error),
+}
+
+pub async fn delete_agent(
+    state: &AppState,
+    user_id: Uuid,
+    is_superuser: bool,
+    agent_id: Uuid,
+) -> DeleteAgentOutcome {
+    let claims = Claims {
+        sub: user_id.to_string(),
+        username: String::new(),
+        is_superuser,
+    };
+    if !crate::acl::can_manage_agent(state, &claims, agent_id).await {
+        return DeleteAgentOutcome::Forbidden;
+    }
+
+    // First lock the live row. If a transfer or managed conversion was
+    // committing, the next statement sees its committed binding state, not
+    // a pre-wait snapshot. Only the winner claims the delete and does cleanup.
+    let claim = async {
+        let mut tx = state.db.begin().await?;
+        let locked: Option<Uuid> = sqlx::query_scalar(
+            "SELECT id FROM agents WHERE id=$1 AND deleted_at IS NULL
+             AND ($2 OR owner_id=$3) FOR UPDATE",
+        )
+        .bind(agent_id)
+        .bind(is_superuser)
+        .bind(user_id)
+        .fetch_optional(&mut *tx)
+        .await?;
+        if locked.is_none() {
+            return Ok::<_, sqlx::Error>(None);
+        }
+        // RETURNING identifies the binding before the AFTER trigger retires
+        // it. Mark stopped even for a managed row whose teardown later fails.
+        let target: (String, bool) = sqlx::query_as(
+            "UPDATE agents a SET deleted_at=now(), status='stopped' WHERE id=$1
+             RETURNING name, EXISTS (
+               SELECT 1 FROM nanda_external_connections c WHERE c.agent_id=a.id AND c.owner_id=a.owner_id
+             )",
+        )
+        .bind(agent_id)
+        .fetch_one(&mut *tx)
+        .await?;
+        tx.commit().await?;
+        Ok(Some(target))
+    };
+    let (name, external) = match claim.await {
+        Ok(Some(target)) => target,
+        Ok(None) => return DeleteAgentOutcome::NotFound,
+        Err(e) => return DeleteAgentOutcome::Error(e),
+    };
+
+    crate::agent_lifecycle::after_soft_delete(state, agent_id).await;
+    if external {
+        // No local workload belongs to a remote connection. In particular
+        // never try to destroy an unrelated container by a guessed name.
+        return DeleteAgentOutcome::Deleted(DeletedAgent {
+            deleted: true,
+            agent_id,
+            containers_stopped: 0,
+            runtime_errors: vec![],
+        });
+    }
+
+    // Every real deploy path keys the running container on the agent's UUID, never the
+    // display name (see build_agent_spec's doc comment) — so the UUID-keyed id must always
+    // be tried, not just when an `agent_deployments` row happens to confirm it. Relying
+    // solely on that join left agents deployed before this row existed (or never tracked
+    // for any other reason) permanently un-removable: the name-keyed guess below found
+    // nothing, `destroy` no-op'd successfully, and `nasiko rm` reported success while the
+    // real container kept running.
+    //
+    // Collect distinct K8s workload names from non-stopped deployment rows too — for
+    // pre-UUID-keying legacy containers, `k8s_deployment_name` may be the only place the
+    // real identifier was recorded. `name` is kept as a last-resort fallback for
+    // containers created before UUID-keying existed at all.
+    let k8s_names: Vec<String> = sqlx::query_scalar(
+        "SELECT DISTINCT k8s_deployment_name FROM agent_deployments
+         WHERE agent_id = $1 AND status != 'stopped' AND k8s_deployment_name IS NOT NULL",
+    )
+    .bind(agent_id)
+    .fetch_all(&state.db)
+    .await
+    .unwrap_or_default();
+
+    let mut containers_to_stop: Vec<String> = vec![agent_id.to_string(), name.clone()];
+    for kn in k8s_names {
+        if !containers_to_stop.contains(&kn) {
+            containers_to_stop.push(kn);
+        }
+    }
+
+    // Tear down all identified containers before deleting DB records (best-effort).
+    let mut containers_stopped = 0usize;
+    let mut runtime_errors: Vec<String> = vec![];
+    for container_name in &containers_to_stop {
+        match state
+            .runtime
+            .destroy(&ContainerId::new(container_name))
+            .await
+        {
+            Ok(()) => {
+                containers_stopped += 1;
+            }
+            Err(e) => {
+                // Absent/already-stopped containers are expected; log but don't fail.
+                tracing::debug!(%e, %agent_id, container_name, "delete agent: runtime.destroy — absent or already stopped");
+                runtime_errors.push(format!("{container_name}: {e}"));
+            }
+        }
+    }
+
+    // Converge the deployment history on reality, the same agent-wide sweep a stop
+    // does (`admin::routes::record_lifecycle_status`). Not gated on `runtime_errors`:
+    // the name-keyed fallback above is absent for every UUID-keyed agent, so that list
+    // is almost never empty, and nothing of a deleted agent should still claim to run.
+    // Left alone, these rows list as `running` forever and EE's crash guardian keeps
+    // probing workloads that no longer exist.
+    if let Err(e) = sqlx::query(
+        "UPDATE agent_deployments SET status = 'stopped', updated_at = now()
+         WHERE agent_id = $1 AND status != 'stopped'",
+    )
+    .bind(agent_id)
+    .execute(&state.db)
+    .await
+    {
+        tracing::error!(%e, %agent_id, "delete agent: mark deployments stopped");
+    }
+
+    // The row was already marked by the claiming UPDATE above, so reaching here
+    // means this caller owns the delete — nothing left to decide.
+    DeleteAgentOutcome::Deleted(DeletedAgent {
+        deleted: true,
+        agent_id,
+        containers_stopped,
+        runtime_errors,
+    })
 }
 
 /// Delete an agent and tear down its running containers (best-effort).
@@ -1364,140 +1544,20 @@ pub(crate) async fn delete(
     claims: Claims,
     Path(id): Path<Uuid>,
 ) -> impl IntoResponse {
-    if !crate::acl::can_manage_agent(&state, &claims, id).await {
-        return StatusCode::FORBIDDEN.into_response();
-    }
-
-    // First lock the live row. If a transfer or managed conversion was
-    // committing, the next statement sees its committed binding state, not
-    // a pre-wait snapshot. Only the winner claims the delete and does cleanup.
-    let claim = async {
-        let mut tx = state.db.begin().await?;
-        let locked: Option<Uuid> = sqlx::query_scalar(
-            "SELECT id FROM agents WHERE id=$1 AND deleted_at IS NULL
-             AND ($2 OR owner_id=$3) FOR UPDATE",
-        )
-        .bind(id)
-        .bind(claims.is_superuser)
-        .bind(claims.user_uuid().ok())
-        .fetch_optional(&mut *tx)
-        .await?;
-        if locked.is_none() {
-            return Ok::<_, sqlx::Error>(None);
-        }
-        // RETURNING identifies the binding before the AFTER trigger retires
-        // it. Mark stopped even for a managed row whose teardown later fails.
-        let target: (String, bool) = sqlx::query_as(
-            "UPDATE agents a SET deleted_at=now(), status='stopped' WHERE id=$1
-             RETURNING name, EXISTS (
-               SELECT 1 FROM nanda_external_connections c WHERE c.agent_id=a.id AND c.owner_id=a.owner_id
-             )",
-        )
-        .bind(id)
-        .fetch_one(&mut *tx)
-        .await?;
-        tx.commit().await?;
-        Ok(Some(target))
+    let user_id = match claims.user_uuid() {
+        Ok(id) => id,
+        Err(e) => return e.into_response(),
     };
-    let (name, external) = match claim.await {
-        Ok(Some(target)) => target,
-        Ok(None) => return StatusCode::NOT_FOUND.into_response(),
-        Err(e) => {
+
+    match delete_agent(&state, user_id, claims.is_superuser, id).await {
+        DeleteAgentOutcome::Deleted(deleted) => (StatusCode::OK, Json(deleted)).into_response(),
+        DeleteAgentOutcome::Forbidden => StatusCode::FORBIDDEN.into_response(),
+        DeleteAgentOutcome::NotFound => StatusCode::NOT_FOUND.into_response(),
+        DeleteAgentOutcome::Error(e) => {
             tracing::error!(%e, %id, "delete agent: claim soft delete");
-            return (StatusCode::INTERNAL_SERVER_ERROR, "internal server error").into_response();
-        }
-    };
-
-    crate::agent_lifecycle::after_soft_delete(&state, id).await;
-    if external {
-        // No local workload belongs to a remote connection. In particular
-        // never try to destroy an unrelated container by a guessed name.
-        return Json(DeletedAgent {
-            deleted: true,
-            agent_id: id,
-            containers_stopped: 0,
-            runtime_errors: vec![],
-        })
-        .into_response();
-    }
-
-    // Every real deploy path keys the running container on the agent's UUID, never the
-    // display name (see build_agent_spec's doc comment) — so the UUID-keyed id must always
-    // be tried, not just when an `agent_deployments` row happens to confirm it. Relying
-    // solely on that join left agents deployed before this row existed (or never tracked
-    // for any other reason) permanently un-removable: the name-keyed guess below found
-    // nothing, `destroy` no-op'd successfully, and `nasiko rm` reported success while the
-    // real container kept running.
-    //
-    // Collect distinct K8s workload names from non-stopped deployment rows too — for
-    // pre-UUID-keying legacy containers, `k8s_deployment_name` may be the only place the
-    // real identifier was recorded. `name` is kept as a last-resort fallback for
-    // containers created before UUID-keying existed at all.
-    let k8s_names: Vec<String> = sqlx::query_scalar(
-        "SELECT DISTINCT k8s_deployment_name FROM agent_deployments
-         WHERE agent_id = $1 AND status != 'stopped' AND k8s_deployment_name IS NOT NULL",
-    )
-    .bind(id)
-    .fetch_all(&state.db)
-    .await
-    .unwrap_or_default();
-
-    let mut containers_to_stop: Vec<String> = vec![id.to_string(), name.clone()];
-    for kn in k8s_names {
-        if !containers_to_stop.contains(&kn) {
-            containers_to_stop.push(kn);
+            (StatusCode::INTERNAL_SERVER_ERROR, "internal server error").into_response()
         }
     }
-
-    // Tear down all identified containers before deleting DB records (best-effort).
-    let mut containers_stopped = 0usize;
-    let mut runtime_errors: Vec<String> = vec![];
-    for container_name in &containers_to_stop {
-        match state
-            .runtime
-            .destroy(&ContainerId::new(container_name))
-            .await
-        {
-            Ok(()) => {
-                containers_stopped += 1;
-            }
-            Err(e) => {
-                // Absent/already-stopped containers are expected; log but don't fail.
-                tracing::debug!(%e, %id, container_name, "delete agent: runtime.destroy — absent or already stopped");
-                runtime_errors.push(format!("{container_name}: {e}"));
-            }
-        }
-    }
-
-    // Converge the deployment history on reality, the same agent-wide sweep a stop
-    // does (`admin::routes::record_lifecycle_status`). Not gated on `runtime_errors`:
-    // the name-keyed fallback above is absent for every UUID-keyed agent, so that list
-    // is almost never empty, and nothing of a deleted agent should still claim to run.
-    // Left alone, these rows list as `running` forever and EE's crash guardian keeps
-    // probing workloads that no longer exist.
-    if let Err(e) = sqlx::query(
-        "UPDATE agent_deployments SET status = 'stopped', updated_at = now()
-         WHERE agent_id = $1 AND status != 'stopped'",
-    )
-    .bind(id)
-    .execute(&state.db)
-    .await
-    {
-        tracing::error!(%e, %id, "delete agent: mark deployments stopped");
-    }
-
-    // The row was already marked by the claiming UPDATE above, so reaching here
-    // means this caller owns the delete — nothing left to decide.
-    (
-        StatusCode::OK,
-        Json(DeletedAgent {
-            deleted: true,
-            agent_id: id,
-            containers_stopped,
-            runtime_errors,
-        }),
-    )
-        .into_response()
 }
 
 /// List an agent's build/version history.

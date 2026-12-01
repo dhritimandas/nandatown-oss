@@ -9,6 +9,16 @@ use uuid::Uuid;
 
 const PATH: &str = "/api/nanda/external-agents";
 
+#[derive(Default)]
+struct Retired(std::sync::Mutex<Vec<Uuid>>);
+
+#[async_trait::async_trait]
+impl nasiko_server::agent_lifecycle::AgentDeletionHook for Retired {
+    async fn on_agent_deleted(&self, id: Uuid) {
+        self.0.lock().unwrap().push(id);
+    }
+}
+
 async fn user(s: &TestServer, name: &str) -> Uuid {
     sqlx::query_scalar("INSERT INTO users (username,email) VALUES ($1,$2) RETURNING id")
         .bind(name)
@@ -35,6 +45,29 @@ async fn get(s: &TestServer, caller: Uuid) -> Value {
         .unwrap();
     assert_eq!(res.status(), 200);
     res.json().await.unwrap()
+}
+
+#[tokio::test]
+#[serial_test::serial]
+async fn external_route_budget_keeps_each_members_requests_separate() {
+    let s = TestServer::start().await;
+    let first = user(&s, "first-budget-member").await;
+    let second = user(&s, "second-budget-member").await;
+    for _ in 0..30 {
+        assert_eq!(get(&s, first).await, json!([]));
+    }
+    let limited = common::as_member(s.client.get(s.url(PATH)), &first.to_string(), "first")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(limited.status(), 429);
+    assert!(limited.headers().contains_key("retry-after"));
+    assert_eq!(
+        limited.json::<Value>().await.unwrap(),
+        json!({"error": "rate_limited"})
+    );
+    assert_eq!(get(&s, second).await, json!([]));
+    s.cleanup().await;
 }
 
 #[tokio::test]
@@ -404,14 +437,6 @@ async fn catalog_detail_recognizes_only_an_active_owned_binding_and_retires_gene
 #[serial_test::serial]
 async fn disconnect_stops_the_record_and_tombstones_its_platform_credentials() {
     use nasiko_mcp_gateway::agent_tokens::{TokenScope, mint_scoped};
-    #[derive(Default)]
-    struct Retired(std::sync::Mutex<Vec<Uuid>>);
-    #[async_trait::async_trait]
-    impl nasiko_server::agent_lifecycle::AgentDeletionHook for Retired {
-        async fn on_agent_deleted(&self, id: Uuid) {
-            self.0.lock().unwrap().push(id);
-        }
-    }
     let s = TestServer::start().await;
     let retired = std::sync::Arc::new(Retired::default());
     s.state.agent_deletion_hook.install(retired.clone());
@@ -440,8 +465,11 @@ async fn disconnect_stops_the_record_and_tombstones_its_platform_credentials() {
 
 #[tokio::test]
 #[serial_test::serial]
-async fn generic_delete_tears_down_only_managed_agents() {
+async fn generic_delete_retires_both_agent_types_but_only_tears_down_managed_workloads() {
+    use nasiko_mcp_gateway::agent_tokens::{TokenScope, mint_scoped};
     let s = TestServer::start().await;
+    let retired = std::sync::Arc::new(Retired::default());
+    s.state.agent_deletion_hook.install(retired.clone());
     let owner = user(&s, "generic-owner").await;
     let external = seed_connection(&s, owner).await;
     let managed: Uuid = sqlx::query_scalar(
@@ -453,6 +481,9 @@ async fn generic_delete_tears_down_only_managed_agents() {
     .unwrap();
     let mut stopped = Vec::new();
     for id in [external, managed] {
+        for scope in [TokenScope::Gateway, TokenScope::State] {
+            mint_scoped(&s.db, id, scope).await.unwrap();
+        }
         let res = common::as_member(
             s.client.delete(s.url(&format!("/api/agents/{id}"))),
             &owner.to_string(),
@@ -465,11 +496,34 @@ async fn generic_delete_tears_down_only_managed_agents() {
         let body: Value = res.json().await.unwrap();
         assert_eq!(body["runtime_errors"], json!([]));
         stopped.push(body["containers_stopped"].as_u64().unwrap());
+
+        let row: (bool, String, bool, bool) = sqlx::query_as(
+            "SELECT a.deleted_at IS NOT NULL, a.status,
+                    g.revoked_at IS NOT NULL, s.revoked_at IS NOT NULL
+             FROM agents a JOIN agent_gateway_tokens g ON g.agent_id=a.id
+                           JOIN agent_state_tokens s ON s.agent_id=a.id WHERE a.id=$1",
+        )
+        .bind(id)
+        .fetch_one(&s.db)
+        .await
+        .unwrap();
+        assert_eq!(row, (true, "stopped".into(), true, true));
+        // A superuser still reaches the shared delete routine after tombstoning.
+        let again = common::as_superuser(
+            s.client.delete(s.url(&format!("/api/agents/{id}"))),
+            &owner.to_string(),
+            "generic-owner",
+        )
+        .send()
+        .await
+        .unwrap();
+        assert_eq!(again.status(), 404);
     }
     s.cleanup().await;
     // This runtime reports success for each destroy. An unbound agent checks
     // both its UUID-keyed container and the legacy name fallback.
     assert_eq!(stopped, [0, 2]);
+    assert_eq!(*retired.0.lock().unwrap(), [external, managed]);
 }
 
 #[tokio::test]
@@ -576,13 +630,86 @@ async fn authorized_source_conversion_retires_the_binding_and_queues_the_build()
     )
     .multipart(conversion_form().text("parking_policy", "resident"));
     let res = req.send().await.unwrap();
-    let row: (bool, i64, String) = sqlx::query_as(
+    let row: (bool, i64, String, Option<String>) = sqlx::query_as(
         "SELECT EXISTS(SELECT 1 FROM nanda_external_connections WHERE agent_id=$1),
-           (SELECT COUNT(*) FROM agent_builds WHERE agent_id=$1), parking_policy FROM agents WHERE id=$1")
-        .bind(id).fetch_one(&s.db).await.unwrap();
+           (SELECT COUNT(*) FROM agent_builds WHERE agent_id=$1), parking_policy,
+           (SELECT payload->>'prev_status' FROM build_jobs WHERE agent_id=$1)
+         FROM agents WHERE id=$1",
+    )
+    .bind(id)
+    .fetch_one(&s.db)
+    .await
+    .unwrap();
     s.cleanup().await;
     assert_eq!(res.status(), 202);
-    assert_eq!(row, (false, 1, "resident".into()));
+    assert_eq!(row, (false, 1, "resident".into(), None));
+}
+
+#[tokio::test]
+#[serial_test::serial]
+async fn declined_conversion_does_not_restore_retired_external_registration() {
+    let s = TestServer::start().await;
+    let owner = user(&s, "declined-convert-owner").await;
+    let id = seed_connection(&s, owner).await;
+    s.runtime
+        .set_decline_deploy(Some(("start_refused", "Test runtime declined deploy")));
+    let zip = common::make_zip(&[
+        (
+            "Dockerfile",
+            b"FROM python:3.11-slim\nCMD [\"python\", \"agent.py\"]",
+        ),
+        ("agent.py", b"print(17)"),
+    ]);
+    let response = common::as_superuser(
+        s.client.put(s.url(&format!("/api/agents/{id}/update"))),
+        &owner.to_string(),
+        "declined-convert-owner",
+    )
+    .multipart(
+        reqwest::multipart::Form::new()
+            .text("version", "2.0.0")
+            .part(
+                "source",
+                reqwest::multipart::Part::bytes(zip).file_name("agent.zip"),
+            ),
+    )
+    .send()
+    .await
+    .unwrap();
+    assert_eq!(response.status(), 202);
+    let body: Value = response.json().await.unwrap();
+    let build = Uuid::parse_str(body["build_id"].as_str().unwrap()).unwrap();
+    let mut outcome = (String::new(), None::<String>);
+    for _ in 0..60 {
+        outcome = sqlx::query_as(
+            "SELECT b.status::text, u.error_message FROM agent_builds b
+             LEFT JOIN upload_status u ON u.upload_id=b.id::text WHERE b.id=$1",
+        )
+        .bind(build)
+        .fetch_one(&s.db)
+        .await
+        .unwrap();
+        if outcome.0 == "success" || (outcome.0 == "failed" && outcome.1.is_some()) {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+    }
+    let state: (String, Option<String>, bool, bool) = sqlx::query_as(
+        "SELECT a.status, a.image,
+                EXISTS (SELECT 1 FROM nanda_external_connections c WHERE c.agent_id=a.id),
+                EXISTS (SELECT 1 FROM agent_deployments d WHERE d.agent_id=a.id AND d.status='running')
+         FROM agents a WHERE a.id=$1",
+    )
+    .bind(id)
+    .fetch_one(&s.db)
+    .await
+    .unwrap();
+    s.cleanup().await;
+    assert_eq!(
+        outcome,
+        ("failed".into(), Some("Test runtime declined deploy".into()))
+    );
+    assert_eq!(state, ("failed".into(), None, false, false));
 }
 
 #[tokio::test]
